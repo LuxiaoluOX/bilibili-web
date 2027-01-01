@@ -120,6 +120,27 @@ async function ensureAlias(client: pg.PoolClient, weaponId: string, alias: strin
   );
 }
 
+export async function reconcilePendingWeaponDiscoveriesForWeapon(
+  client: pg.PoolClient,
+  input: { weaponId: string; canonicalName: string; aliases?: string[]; reviewerId?: string | null },
+) {
+  const canonicalNormalized = normalizeLabel(input.canonicalName);
+  const normalizedLabels = [...new Set(
+    [input.canonicalName, ...(input.aliases ?? [])].map(normalizeLabel).filter(Boolean),
+  )];
+  if (!normalizedLabels.length) return 0;
+  const result = await client.query(
+    `update weapon_discoveries
+     set status = case when normalized_name = $2 then 'confirmed' else 'mapped' end,
+         resolved_weapon_id = $1,
+         reviewed_by = coalesce($4::uuid, reviewed_by),
+         reviewed_at = now()
+     where status = 'pending' and normalized_name = any($3::text[])`,
+    [input.weaponId, canonicalNormalized, normalizedLabels, input.reviewerId ?? null],
+  );
+  return result.rowCount ?? 0;
+}
+
 function normalizeWeaponInput(input: WeaponDirectoryInput) {
   const canonicalName = input.canonicalName.trim();
   if (!canonicalName) throw new Error("请输入标准武器名");
@@ -163,6 +184,12 @@ export async function createWeapon(input: WeaponDirectoryInput, actorId: string)
       [normalized.canonicalName, normalized.normalizedName, normalized.weaponType, normalized.introducedSeason, normalized.status, actorId],
     );
     for (const alias of desiredAliases) await ensureAlias(client, weapon.rows[0].id, alias);
+    await reconcilePendingWeaponDiscoveriesForWeapon(client, {
+      weaponId: weapon.rows[0].id,
+      canonicalName: normalized.canonicalName,
+      aliases: desiredAliases,
+      reviewerId: actorId,
+    });
     await client.query(
       `insert into audit_logs (actor_id, action, entity_type, entity_id, details)
        values ($1, 'weapon.created', 'weapon', $2, $3::jsonb)`,
@@ -215,6 +242,12 @@ export async function updateWeapon(weaponId: string, input: WeaponDirectoryInput
       [weaponId, normalizedAliases],
     );
     for (const alias of desiredAliases) await ensureAlias(client, weaponId, alias);
+    await reconcilePendingWeaponDiscoveriesForWeapon(client, {
+      weaponId,
+      canonicalName: normalized.canonicalName,
+      aliases: desiredAliases,
+      reviewerId: actorId,
+    });
     await client.query(
       `insert into audit_logs (actor_id, action, entity_type, entity_id, details)
        values ($1, 'weapon.updated', 'weapon', $2, $3::jsonb)`,
@@ -310,6 +343,12 @@ export async function importWeaponDirectory(raw: string, actorId: string) {
       for (const alias of aliases) {
         await ensureAlias(client, weapon.rows[0].id, alias);
       }
+      await reconcilePendingWeaponDiscoveriesForWeapon(client, {
+        weaponId: weapon.rows[0].id,
+        canonicalName: name,
+        aliases,
+        reviewerId: actorId,
+      });
       count += 1;
     }
     await client.query(

@@ -2,6 +2,7 @@ import type pg from "pg";
 import { getPool } from "../app/lib/db.server";
 import { INVALID_LEGACY_WEAPON_NAMES, OFFICIAL_WEAPON_CATALOG } from "../app/lib/weapon-catalog-data";
 import { normalizeLabel } from "../app/lib/parser";
+import { reconcilePendingWeaponDiscoveriesForWeapon } from "../app/lib/weapon-catalog.server";
 
 type WeaponRow = { id: string; canonical_name: string; normalized_name: string };
 
@@ -135,6 +136,7 @@ async function syncCatalog() {
     let buildsRenamed = 0;
     let referencesRenamed = 0;
     let aliasesInserted = 0;
+    let discoveriesResolved = 0;
 
     for (const seed of OFFICIAL_WEAPON_CATALOG) {
       const desiredNormalized = normalizeLabel(seed.canonicalName);
@@ -216,6 +218,11 @@ async function syncCatalog() {
         );
         aliasesInserted += result.rowCount ?? 0;
       }
+      discoveriesResolved += await reconcilePendingWeaponDiscoveriesForWeapon(client, {
+        weaponId: target.id,
+        canonicalName: seed.canonicalName,
+        aliases,
+      });
     }
 
     let invalidRemoved = 0;
@@ -260,10 +267,10 @@ async function syncCatalog() {
       [officialNames],
     );
 
-    const details = { mode: dryRun ? "dry-run" : "apply", catalogSize: OFFICIAL_WEAPON_CATALOG.length, inserted, updated, merged, buildsMerged, buildsRenamed, referencesRenamed, invalidRemoved, invalidBuildsRemoved, aliasesInserted, unexpected: unexpected.rows.map((row) => row.canonical_name) };
+    const details = { mode: dryRun ? "dry-run" : "apply", catalogSize: OFFICIAL_WEAPON_CATALOG.length, inserted, updated, merged, buildsMerged, buildsRenamed, referencesRenamed, invalidRemoved, invalidBuildsRemoved, aliasesInserted, discoveriesResolved, unexpected: unexpected.rows.map((row) => row.canonical_name) };
     await client.query(
       `insert into audit_logs (action, entity_type, entity_id, details)
-       values ('weapon.catalog_synced', 'weapon_catalog', 'official-s1-s11', $1::jsonb)`,
+       values ('weapon.catalog_synced', 'weapon_catalog', 'official-s1-s12', $1::jsonb)`,
       [JSON.stringify(details)],
     );
     if (dryRun) await client.query("rollback");

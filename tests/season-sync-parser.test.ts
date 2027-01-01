@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSeasonAnnouncement, steamMarkupToText } from "../app/lib/season-sync-parser";
+import { parseSeasonAnnouncement, parseTencentSeasonHomepage, steamMarkupToText } from "../app/lib/season-sync-parser";
 
 describe("season announcement parser", () => {
   it("extracts the season boundary and new weapons from an official Steam announcement", () => {
@@ -52,5 +52,35 @@ describe("season announcement parser", () => {
 
   it("strips Steam markup while keeping readable line boundaries", () => {
     expect(steamMarkupToText("[p]First[/p][p][b]Second[/b][/p]")).toContain("First\nSecond");
+  });
+
+  it("extracts the mainland season from the official Tencent homepage title", () => {
+    const parsed = parseTencentSeasonHomepage(`<!doctype html><html><head>
+      <title>纵是棋子，亦燃微光。《三角洲行动》11月5日，全新「微光」赛季，身陷棋局择光而行！</title>
+      <link rel="stylesheet" href="https://df.qq.com/cp/a20261030ma5/css/style.css">
+    </head></html>`, [
+      { code: "S11", name: "群星", startsAt: "2026-09-04T00:00:00+08:00" },
+    ]);
+    expect(parsed).toMatchObject({
+      seasonCode: "S12",
+      seasonName: "微光",
+      startsAt: "2026-11-05T00:00:00+08:00",
+      weapons: [],
+    });
+  });
+
+  it("does not advance again while the homepage still shows the published season", () => {
+    const parsed = parseTencentSeasonHomepage(`<title>《三角洲行动》11月5日，全新「微光」赛季正式开启！</title>
+      <script src="/cp/a20261030ma5/js/main.js"></script>`, [
+      { code: "S12", name: "微光", startsAt: "2026-11-05T00:00:00+08:00" },
+      { code: "S11", name: "群星", startsAt: "2026-09-04T00:00:00+08:00" },
+    ]);
+    expect(parsed?.seasonCode).toBe("S12");
+  });
+
+  it("rejects ordinary Tencent event titles", () => {
+    expect(parseTencentSeasonHomepage("<title>三角洲行动万圣节活动开启</title>", [
+      { code: "S11", name: "群星", startsAt: "2026-09-04T00:00:00+08:00" },
+    ])).toBeNull();
   });
 });

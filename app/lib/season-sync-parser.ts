@@ -20,6 +20,12 @@ export type SeasonNewsItem = {
   contents: string;
 };
 
+export type KnownSeason = {
+  code: string;
+  name: string;
+  startsAt: string;
+};
+
 const MONTHS: Record<string, number> = {
   january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
   july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
@@ -128,5 +134,49 @@ export function parseSeasonAnnouncement(item: SeasonNewsItem): ParsedSeasonAnnou
     startsAt,
     weapons,
     evidenceExcerpt: [item.title, evidenceLine].filter(Boolean).join(" · ").slice(0, 500),
+  };
+}
+
+/**
+ * The mainland China service announces a new season on the official Tencent
+ * landing page before the global Steam announcement is published. The page is
+ * GBK encoded and its title is the only stable, machine-readable season field.
+ * Keep the parser deliberately strict so an ordinary event page cannot advance
+ * the season timeline.
+ */
+export function parseTencentSeasonHomepage(html: string, knownSeasons: KnownSeason[]): ParsedSeasonAnnouncement | null {
+  const title = html.match(/<title>([^<]+)<\/title>/i)?.[1]
+    ?.replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .trim();
+  if (!title || !title.includes("《三角洲行动》") || !title.includes("全新") || !title.includes("赛季")) return null;
+
+  const match = title.match(/(\d{1,2})月(\d{1,2})日[^。！？]*全新[「『“\"]([^」』”\"]{2,30})[」』”\"]赛季/);
+  if (!match) return null;
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const campaignYear = Number(html.match(/\/(?:cp\/)?a(20\d{2})\d{4}[a-z0-9_-]*\//i)?.[1]);
+  const fallbackYear = new Date().getFullYear();
+  const year = Number.isFinite(campaignYear) ? campaignYear : fallbackYear;
+  const startsAt = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T00:00:00+08:00`;
+  const seasonName = match[3].trim();
+  const startTime = new Date(startsAt).getTime();
+  if (!Number.isFinite(startTime)) return null;
+
+  const sameSeason = knownSeasons.find((season) => season.name === seasonName
+    || new Date(season.startsAt).getTime() === startTime);
+  const latestStart = Math.max(0, ...knownSeasons.map((season) => new Date(season.startsAt).getTime()));
+  if (!sameSeason && startTime <= latestStart) return null;
+  const highestNumber = Math.max(0, ...knownSeasons.map((season) => Number(season.code.replace(/^S/i, "")) || 0));
+  const seasonCode = sameSeason?.code ?? `S${highestNumber + 1}`;
+
+  return {
+    seasonCode,
+    seasonName,
+    startsAt,
+    weapons: [],
+    evidenceExcerpt: title.slice(0, 500),
   };
 }

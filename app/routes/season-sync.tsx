@@ -101,7 +101,7 @@ export default function SeasonSync({ loaderData }: Route.ComponentProps) {
   ];
 
   const sourceColumns: ColumnsType<Source> = [
-    { title: "官方来源", dataIndex: "provider", width: 120, render: () => <Tag color="blue">Steam 官方</Tag> },
+    { title: "官方来源", dataIndex: "provider", width: 130, render: (value) => value === "tencent" ? <Tag color="green">腾讯国服官网</Tag> : <Tag color="blue">Steam 官方</Tag> },
     { title: "公告标题", dataIndex: "title", width: 420, ellipsis: true, render: (value, row) => <a href={row.sourceUrl} target="_blank" rel="noreferrer"><LinkOutlined /> {value}</a> },
     { title: "公告发布时间", dataIndex: "publishedAt", width: 190, align: "center", render: dateTime },
     { title: "最近核验", dataIndex: "lastSeenAt", width: 190, align: "center", render: dateTime },

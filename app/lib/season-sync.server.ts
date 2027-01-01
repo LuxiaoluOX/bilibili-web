@@ -4,9 +4,18 @@ import { audit } from "./audit.server";
 import { getPool, query, transaction } from "./db.server";
 import { normalizeLabel } from "./parser";
 import { reparseStoredSourcesInTransaction } from "./crawler.server";
-import { parseSeasonAnnouncement, type DetectedSeasonWeapon, type SeasonNewsItem } from "./season-sync-parser";
+import { reconcilePendingWeaponDiscoveriesForWeapon } from "./weapon-catalog.server";
+import {
+  parseSeasonAnnouncement,
+  parseTencentSeasonHomepage,
+  type DetectedSeasonWeapon,
+  type KnownSeason,
+  type ParsedSeasonAnnouncement,
+  type SeasonNewsItem,
+} from "./season-sync-parser";
 
 const STEAM_NEWS_URL = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=2507950&count=40&maxlength=0&format=json";
+const TENCENT_OFFICIAL_URL = "https://df.qq.com/";
 const SCHEDULE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 type SeasonSyncTrigger = "manual" | "schedule";
@@ -46,6 +55,26 @@ async function fetchSteamSeasonNews() {
   const payload = await response.json() as { appnews?: { newsitems?: SeasonNewsItem[] } };
   return payload.appnews?.newsitems ?? [];
 }
+
+async function fetchTencentSeasonHomepage(knownSeasons: KnownSeason[]) {
+  const response = await fetch(TENCENT_OFFICIAL_URL, {
+    headers: { "user-agent": "SJZ-Season-Sync/1.1" },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) throw new Error(`腾讯国服官网返回 ${response.status}`);
+  const html = new TextDecoder("gbk").decode(await response.arrayBuffer());
+  return { html, announcement: parseTencentSeasonHomepage(html, knownSeasons) };
+}
+
+type ParsedSource = {
+  provider: "tencent" | "steam";
+  externalId: string;
+  title: string;
+  sourceUrl: string;
+  publishedAt: Date;
+  rawContent: string;
+  announcement: ParsedSeasonAnnouncement;
+};
 
 async function createRun(kind: "check" | "publish", trigger: SeasonSyncTrigger, actorId: string | null) {
   const result = await query<{ id: string }>(
@@ -96,12 +125,40 @@ export async function checkSeasonUpdates(trigger: SeasonSyncTrigger, actorId: st
   return withSeasonCheckLock(async () => {
     const runId = await createRun("check", trigger, actorId);
     try {
-      const items = await fetchSteamSeasonNews();
-      const parsed = items.flatMap((item) => {
+      const existingSeasons = await query<{ code: string; name: string; starts_at: Date }>(
+        "select code,name,starts_at from game_seasons order by starts_at desc",
+      );
+      const knownSeasons = existingSeasons.rows.map((row) => ({
+        code: row.code,
+        name: row.name,
+        startsAt: row.starts_at.toISOString(),
+      }));
+      const [items, tencent] = await Promise.all([
+        fetchSteamSeasonNews(),
+        fetchTencentSeasonHomepage(knownSeasons),
+      ]);
+      const parsedSteam: ParsedSource[] = items.flatMap((item) => {
         const announcement = parseSeasonAnnouncement(item);
-        return announcement ? [{ item, announcement }] : [];
+        return announcement ? [{
+          provider: "steam" as const,
+          externalId: item.gid,
+          title: item.title,
+          sourceUrl: item.url,
+          publishedAt: new Date(item.date * 1000),
+          rawContent: item.contents,
+          announcement,
+        }] : [];
       });
-      const existingSeasons = await query<{ code: string }>("select code from game_seasons");
+      const parsedTencent: ParsedSource[] = tencent.announcement ? [{
+        provider: "tencent",
+        externalId: `${tencent.announcement.seasonCode}:${tencent.announcement.startsAt.slice(0, 10)}`,
+        title: tencent.announcement.evidenceExcerpt,
+        sourceUrl: TENCENT_OFFICIAL_URL,
+        publishedAt: new Date(tencent.announcement.startsAt),
+        rawContent: tencent.html,
+        announcement: tencent.announcement,
+      }] : [];
+      const parsed = [...parsedTencent, ...parsedSteam];
       const currentMax = Math.max(0, ...existingSeasons.rows.map((row) => seasonNumber(row.code)));
       const catalog = await query<{ normalized_name: string; normalized_alias: string | null }>(
         `select w.normalized_name, wa.normalized_alias from weapons w
@@ -110,15 +167,24 @@ export async function checkSeasonUpdates(trigger: SeasonSyncTrigger, actorId: st
       const knownWeapons = new Set(catalog.rows.flatMap((row) => [row.normalized_name, row.normalized_alias].filter((value): value is string => Boolean(value))));
       let changesFound = 0;
 
-      for (const { item, announcement } of parsed) {
+      for (const sourceItem of parsed) {
+        const { announcement } = sourceItem;
+        // Steam and the mainland China service can use different season names
+        // and launch dates for the same S-number. Once a China season boundary
+        // is published, supplementary global evidence may add weapons but must
+        // never overwrite the authoritative mainland timeline.
+        const publishedSeason = existingSeasons.rows.find((season) => season.code === announcement.seasonCode);
+        const seasonName = publishedSeason?.name ?? announcement.seasonName;
+        const startsAt = publishedSeason?.starts_at ?? new Date(announcement.startsAt);
         const source = await query<{ id: string }>(
           `insert into season_sync_sources(provider, external_id, title, source_url, published_at, content_hash, raw_content)
-           values('steam', $1, $2, $3, $4, $5, $6)
+           values($1, $2, $3, $4, $5, $6, $7)
            on conflict(provider, external_id) do update set title=excluded.title, source_url=excluded.source_url,
              published_at=excluded.published_at, content_hash=excluded.content_hash, raw_content=excluded.raw_content,
              fetched_at=now(), last_seen_at=now()
            returning id`,
-          [item.gid, item.title.slice(0, 500), item.url, new Date(item.date * 1000), hashContent(item.contents), item.contents.slice(0, 150_000)],
+          [sourceItem.provider, sourceItem.externalId, sourceItem.title.slice(0, 500), sourceItem.sourceUrl,
+            sourceItem.publishedAt, hashContent(sourceItem.rawContent), sourceItem.rawContent.slice(0, 150_000)],
         );
         const missingWeapons = announcement.weapons.filter((weapon) => !knownWeapons.has(normalizeLabel(weapon.canonicalName)));
         const isNewSeason = seasonNumber(announcement.seasonCode) > currentMax;
@@ -140,20 +206,23 @@ export async function checkSeasonUpdates(trigger: SeasonSyncTrigger, actorId: st
               or season_sync_candidates.detected_weapons is distinct from excluded.detected_weapons
               or season_sync_candidates.evidence is distinct from excluded.evidence
            returning true changed`,
-          [source.rows[0].id, announcement.seasonCode, announcement.seasonName, new Date(announcement.startsAt),
-            JSON.stringify(announcement.weapons), JSON.stringify({ excerpt: announcement.evidenceExcerpt, provider: "Steam 官方公告" })],
+          [source.rows[0].id, announcement.seasonCode, seasonName, startsAt,
+            JSON.stringify(announcement.weapons), JSON.stringify({
+              excerpt: announcement.evidenceExcerpt,
+              provider: sourceItem.provider === "tencent" ? "腾讯国服官网" : "Steam 官方公告",
+            })],
         );
         if (candidate.rows[0]?.changed) changesFound += 1;
       }
 
       const status = changesFound ? "succeeded" : "no_changes";
       await finishRun(runId, status, {
-        sourcesChecked: items.length,
+        sourcesChecked: items.length + 1,
         changesFound,
-        summary: { parsedAnnouncements: parsed.length, source: "Steam 官方公告", currentSeason: `S${currentMax}` },
+        summary: { parsedAnnouncements: parsed.length, source: "腾讯国服官网 + Steam 官方公告", currentSeason: `S${currentMax}` },
       });
-      await audit(actorId, "season_sync.checked", "season_sync_run", runId, { trigger, sourcesChecked: items.length, changesFound });
-      return { runId, sourcesChecked: items.length, parsedAnnouncements: parsed.length, changesFound };
+      await audit(actorId, "season_sync.checked", "season_sync_run", runId, { trigger, sourcesChecked: items.length + 1, changesFound });
+      return { runId, sourcesChecked: items.length + 1, parsedAnnouncements: parsed.length, changesFound };
     } catch (error) {
       await finishRun(runId, "failed", { error });
       throw error;
@@ -187,6 +256,12 @@ async function ensureWeapon(client: pg.PoolClient, weapon: DetectedSeasonWeapon,
        on conflict(normalized_alias) do nothing`, [weaponId, alias, normalizeLabel(alias)],
     );
   }
+  await reconcilePendingWeaponDiscoveriesForWeapon(client, {
+    weaponId,
+    canonicalName: weapon.canonicalName,
+    aliases: weapon.aliases,
+    reviewerId: actorId,
+  });
 }
 
 export async function publishSeasonCandidate(candidateId: string, actorId: string) {
@@ -297,4 +372,4 @@ export async function runScheduledSeasonCheckIfDue() {
   return true;
 }
 
-export const seasonSyncSource = { name: "Steam 官方公告", url: STEAM_NEWS_URL, intervalHours: 6 };
+export const seasonSyncSource = { name: "腾讯国服官网 + Steam 官方公告", url: TENCENT_OFFICIAL_URL, intervalHours: 6 };

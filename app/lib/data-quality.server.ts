@@ -28,8 +28,12 @@ type StaleBuildRow = {
   days_without_source: number | null;
 };
 
+type CatalogIntegrityRow = {
+  stale_pending_discoveries: string;
+};
+
 export async function getDataQualityDashboard(periodDays: QualityPeriodDays) {
-  const [metricsResult, staleBuildsResult, worker, credential, modeIntegrity] = await Promise.all([
+  const [metricsResult, staleBuildsResult, worker, credential, modeIntegrity, catalogIntegrityResult] = await Promise.all([
     query<MetricRow>(
       `select
          count(*) filter (where cr.status in ('succeeded', 'partially_succeeded', 'failed'))::text finished_runs,
@@ -68,6 +72,13 @@ export async function getDataQualityDashboard(periodDays: QualityPeriodDays) {
     getWorkerReliability(),
     credentialStatus(),
     getGameModeIntegrity(),
+    query<CatalogIntegrityRow>(
+      `select count(distinct wd.id)::text stale_pending_discoveries
+       from weapon_discoveries wd
+       left join weapons w on w.normalized_name = wd.normalized_name
+       left join weapon_aliases wa on wa.normalized_alias = wd.normalized_name
+       where wd.status = 'pending' and (w.id is not null or wa.weapon_id is not null)`,
+    ),
   ]);
 
   const row = metricsResult.rows[0];
@@ -115,5 +126,8 @@ export async function getDataQualityDashboard(periodDays: QualityPeriodDays) {
     worker,
     credential,
     modeIntegrity,
+    catalogIntegrity: {
+      stalePendingDiscoveries: Number(catalogIntegrityResult.rows[0]?.stale_pending_discoveries ?? 0),
+    },
   };
 }

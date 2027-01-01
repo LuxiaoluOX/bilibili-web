@@ -31,9 +31,10 @@ const S8 = "S8 蝶变时刻 · 2026-01-29";
 const S9 = "S9 回声 · 2026-04-16";
 const S10 = "S10 裂变 · 2026-06-26";
 const S11 = "S11 群星 · 2026-09-04";
+const S12 = "S12 微光 · 2026-11-05";
 
 /**
- * Formal live-service catalog through S11. Cosmetics and melee weapons are
+ * Formal live-service catalog through S12. Cosmetics and melee weapons are
  * intentionally excluded because they do not participate in build-code parsing.
  *
  * Roster: https://www.playdeltaforce.com/events/hq/
@@ -66,6 +67,7 @@ export const OFFICIAL_WEAPON_CATALOG: WeaponCatalogSeed[] = [
   { canonicalName: "AR-57", weaponType: "突击步枪", introducedSeason: S9, aliases: ["AR57"], mergeNames: ["AR57"] },
   { canonicalName: "RM277", weaponType: "突击步枪", introducedSeason: S10 },
   { canonicalName: "MDR", weaponType: "突击步枪", introducedSeason: S11, aliases: ["MDR 308", "MDR308"], mergeNames: ["MDR 308", "MDR308"] },
+  { canonicalName: "AN94", weaponType: "突击步枪", introducedSeason: S12, aliases: ["AN-94", "AN 94"], mergeNames: ["AN-94"] },
 
   { canonicalName: "Bizon", weaponType: "冲锋枪", introducedSeason: S1, aliases: ["野牛"] },
   { canonicalName: "Vector", weaponType: "冲锋枪", introducedSeason: S1, aliases: ["维克托"], mergeNames: ["维克托"] },
